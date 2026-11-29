@@ -629,81 +629,135 @@ add_getdomains() {
         esac
     done
 
+    DOMAINS_URL=''
     if [ "$COUNTRY" == 'russia_inside' ]; then
-        EOF_DOMAINS=DOMAINS=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-dnsmasq-nfset.lst
+        DOMAINS_URL=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-dnsmasq-nfset.lst
     elif [ "$COUNTRY" == 'russia_outside' ]; then
-        EOF_DOMAINS=DOMAINS=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-dnsmasq-nfset.lst
+        DOMAINS_URL=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/outside-dnsmasq-nfset.lst
     elif [ "$COUNTRY" == 'ukraine' ]; then
-        EOF_DOMAINS=DOMAINS=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Ukraine/inside-dnsmasq-nfset.lst
+        DOMAINS_URL=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Ukraine/inside-dnsmasq-nfset.lst
     elif [ "$COUNTRY" == 'konoff' ]; then
-        EOF_DOMAINS=DOMAINS=https://raw.githubusercontent.com/konoff/wglistpublic/refs/heads/main/nfset.lst
+        DOMAINS_URL=https://raw.githubusercontent.com/konoff/wglistpublic/refs/heads/main/nfset.lst
+    fi
+    IPS_URL=${IPS_URL:-}
+
+    if [ "$COUNTRY" == '0' ] && [ -z "$IPS_URL" ]; then
+        printf "\033[32;1mUpdate script skipped\033[0m\n"
+        return 0
     fi
 
-    if [ "$COUNTRY" != '0' ]; then
-        printf "\033[32;1mCreate script /etc/init.d/getdomains\033[0m\n"
-
-cat << EOF > /etc/init.d/getdomains
+    printf "\033[32;1mCreate script /etc/init.d/getdomains\033[0m\n"
+    cat << EOF > /etc/init.d/getdomains
 #!/bin/sh /etc/rc.common
 
 START=99
 
-start () {
-    $EOF_DOMAINS
+DOMAINS=$DOMAINS_URL
+IPS_LIST=$IPS_URL
 EOF
-cat << 'EOF' >> /etc/init.d/getdomains
-    # Атомарная загрузка: качаем в тот же каталог (mv в пределах одной ФС атомарен),
-    # проверяем число строк и синтаксис dnsmasq, и только потом подменяем рабочий файл.
-    TARGET=/tmp/dnsmasq.d/domains.lst
-    TMP="$TARGET.tmp.$$"
-    MAX_ATTEMPTS=10
-    RETRY_SLEEP=30
-    MIN_LINES=10
+    cat << 'EOF' >> /etc/init.d/getdomains
 
-    mkdir -p /tmp/dnsmasq.d
+# Один скрипт обновляет оба списка:
+#   домены -> /tmp/dnsmasq.d/domains.lst, dnsmasq перезапускается ТОЛЬКО при изменении
+#   IP     -> /etc/vpn-ips.lst,          fw4 reload ТОЛЬКО при изменении
+# Загрузка атомарна: tmp в том же каталоге, проверка содержимого, и только потом mv.
+
+TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
+TARGET_IPS=/etc/vpn-ips.lst
+MIN_DOMAINS=10
+MIN_IPS=1
+MAX_ATTEMPTS=10
+RETRY_SLEEP=30
+
+fetch_domains() {
+    [ -n "$DOMAINS" ] || return 0
+    TMP="$TARGET_DOMAINS.tmp.$$"
     i=0
     while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
         i=$((i+1))
         if curl -sSf -L --retry 2 -m 30 "$DOMAINS" -o "$TMP"; then
             tr -d '\r' < "$TMP" > "$TMP.lf" && mv -f "$TMP.lf" "$TMP"
             lines=$(wc -l < "$TMP")
-            if [ "$lines" -ge "$MIN_LINES" ] && dnsmasq --conf-file="$TMP" --test >/dev/null 2>&1; then
-                mv -f "$TMP" "$TARGET"
-                logger -t getdomains "list updated ($lines lines)"
-                /etc/init.d/dnsmasq restart
-                exit 0
+            if [ "$lines" -ge "$MIN_DOMAINS" ] && dnsmasq --conf-file="$TMP" --test >/dev/null 2>&1; then
+                if [ -f "$TARGET_DOMAINS" ] && cmp -s "$TMP" "$TARGET_DOMAINS"; then
+                    logger -t getdomains "domains unchanged ($lines lines), dnsmasq not restarted"
+                else
+                    mv -f "$TMP" "$TARGET_DOMAINS"
+                    logger -t getdomains "domains updated ($lines lines), restarting dnsmasq"
+                    /etc/init.d/dnsmasq restart
+                fi
+                rm -f "$TMP" "$TMP.lf"
+                return 0
             fi
-            logger -t getdomains "list rejected: ${lines:-0} lines (min $MIN_LINES) or dnsmasq --test failed"
+            logger -t getdomains "domains rejected: ${lines:-0} lines (min $MIN_DOMAINS) or dnsmasq --test failed"
         else
-            logger -t getdomains "download failed (attempt $i/$MAX_ATTEMPTS)"
+            logger -t getdomains "domains download failed (attempt $i/$MAX_ATTEMPTS)"
         fi
         rm -f "$TMP" "$TMP.lf"
         sleep $RETRY_SLEEP
     done
+    logger -t getdomains "domains: giving up after $MAX_ATTEMPTS attempts, keeping previous list"
+    return 1
+}
 
-    logger -t getdomains "giving up after $MAX_ATTEMPTS attempts, keeping previous list"
-    exit 1
+fetch_ips() {
+    [ -n "$IPS_LIST" ] || return 0
+    TMP="$TARGET_IPS.tmp.$$"
+    i=0
+    while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
+        i=$((i+1))
+        if curl -sSf -L --retry 2 -m 30 "$IPS_LIST" -o "$TMP"; then
+            tr -d '\r' < "$TMP" > "$TMP.lf" && mv -f "$TMP.lf" "$TMP"
+            lines=$(grep -c -v -E '^[[:space:]]*$' "$TMP")
+            bad=$(grep -c -v -E '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$|^[0-9A-Fa-f:]+(/[0-9]{1,3})?$|^#.*$|^[[:space:]]*$' "$TMP")
+            if [ "${lines:-0}" -ge "$MIN_IPS" ] && [ "${bad:-0}" -eq 0 ]; then
+                if [ -f "$TARGET_IPS" ] && cmp -s "$TMP" "$TARGET_IPS"; then
+                    logger -t getdomains "ip list unchanged ($lines entries), fw4 not reloaded"
+                else
+                    mv -f "$TMP" "$TARGET_IPS"
+                    logger -t getdomains "ip list updated ($lines entries), reloading firewall"
+                    fw4 reload
+                fi
+                rm -f "$TMP" "$TMP.lf"
+                return 0
+            fi
+            logger -t getdomains "ip list rejected: ${bad:-0} bad lines"
+        else
+            logger -t getdomains "ip list download failed (attempt $i/$MAX_ATTEMPTS)"
+        fi
+        rm -f "$TMP" "$TMP.lf"
+        sleep $RETRY_SLEEP
+    done
+    logger -t getdomains "ip list: giving up after $MAX_ATTEMPTS attempts, keeping previous list"
+    return 1
+}
+
+start () {
+    mkdir -p /tmp/dnsmasq.d
+    fetch_domains
+    fetch_ips
+    exit 0
 }
 EOF
 
-        chmod +x /etc/init.d/getdomains
-        /etc/init.d/getdomains enable
+    chmod +x /etc/init.d/getdomains
+    /etc/init.d/getdomains enable
 
-        if crontab -l | grep -q /etc/init.d/getdomains; then
-            printf "\033[32;1mCrontab already configured\033[0m\n"
-
-        else
-            crontab -l | { cat; echo "$CRON_SCHEDULE /etc/init.d/getdomains start"; } | crontab -
-            printf "\033[32;1mIgnore this error. This is normal for a new installation\033[0m\n"
-            /etc/init.d/cron restart
-        fi
-
-        printf "\033[32;1mStart script\033[0m\n"
-
-        /etc/init.d/getdomains start
+    if crontab -l 2>/dev/null | grep -q /etc/init.d/getdomains; then
+        printf "\033[32;1mCrontab already configured\033[0m\n"
+    else
+        crontab -l 2>/dev/null | { cat; echo "$CRON_SCHEDULE /etc/init.d/getdomains start"; } | crontab -
+        printf "\033[32;1mIgnore this error. This is normal for a new installation\033[0m\n"
+        /etc/init.d/cron restart
     fi
+
+    printf "\033[32;1mStart script\033[0m\n"
+    /etc/init.d/getdomains start
 }
 
 add_ip_list() {
+    IPS_URL=''
+
     if [ "$TUNNEL" == 0 ]; then
         printf "\033[32;1mIP list skipped: tunnel is not configured, mark 0x1 has no route\033[0m\n"
         return 0
@@ -740,62 +794,8 @@ add_ip_list() {
     fi
 
     if [ "$IP_LIST" == 'konoff' ]; then
-        EOF_IPS=IPS_LIST=https://raw.githubusercontent.com/konoff/wglistpublic/refs/heads/main/ipset.lst
+        IPS_URL=https://raw.githubusercontent.com/konoff/wglistpublic/refs/heads/main/ipset.lst
     fi
-
-    printf "\033[32;1mCreate script /etc/init.d/getips\033[0m\n"
-    cat << EOF > /etc/init.d/getips
-#!/bin/sh /etc/rc.common
-
-START=99
-
-start () {
-    $EOF_IPS
-EOF
-    cat << 'EOF' >> /etc/init.d/getips
-    IPS_FILE=/etc/vpn-ips.lst
-    TMP="$IPS_FILE.tmp.$$"
-    MAX_ATTEMPTS=10
-    RETRY_SLEEP=30
-    MIN_LINES=1
-
-    # Атомарная загрузка: tmp лежит в том же каталоге (/etc), mv атомарен,
-    # рабочий файл подменяется только после проверки формата всех строк.
-    fetch () {
-        curl -sSf -L --retry 2 -m 30 "$IPS_LIST" -o "$TMP" || return 1
-        tr -d '\r' < "$TMP" > "$TMP.lf" && mv -f "$TMP.lf" "$TMP"
-        [ -s "$TMP" ] || return 1
-        lines=$(grep -c -v -E '^[[:space:]]*$' "$TMP")
-        [ "${lines:-0}" -ge "$MIN_LINES" ] || return 1
-        bad=$(grep -c -v -E '^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$|^[0-9A-Fa-f:]+(/[0-9]{1,3})?$|^#.*$|^[[:space:]]*$' "$TMP")
-        [ "${bad:-0}" -eq 0 ] || return 1
-        return 0
-    }
-
-    start () {
-        i=0
-        while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
-            i=$((i+1))
-            if fetch; then
-                if [ -f "$IPS_FILE" ] && cmp -s "$TMP" "$IPS_FILE"; then
-                    rm -f "$TMP" "$TMP.lf"
-                    exit 0
-                fi
-                mv -f "$TMP" "$IPS_FILE"
-                logger -t getips "list updated ($(grep -c -v -E '^[[:space:]]*$' "$IPS_FILE") lines), reloading firewall"
-                fw4 reload
-                exit 0
-            fi
-            logger -t getips "download failed or list rejected (attempt $i/$MAX_ATTEMPTS)"
-            rm -f "$TMP" "$TMP.lf"
-            sleep $RETRY_SLEEP
-        done
-
-        logger -t getips "giving up after $MAX_ATTEMPTS attempts, keeping previous list"
-        exit 1
-    }
-EOF
-    chmod +x /etc/init.d/getips
 
     # Файл должен существовать до первого чтения fw4: пустой = нет статических записей,
     # но и предупреждения "Unable to load file" в логе не будет
@@ -806,28 +806,14 @@ EOF
     ipset_idx=$(uci show firewall | sed -n "s/^firewall\.@ipset\[\([0-9]*\)\]\.name='vpn_domains'$/\1/p" | head -n 1)
     if [ -z "$ipset_idx" ]; then
         printf "\033[31;1mSet vpn_domains not found. IP list is not attached to firewall.\033[0m\n"
+        IPS_URL=''
         return 1
     fi
 
     uci set "firewall.@ipset[$ipset_idx].loadfile=/etc/vpn-ips.lst"
     uci commit firewall
 
-    printf "\033[32;1mGet IP list\033[0m\n"
-    /etc/init.d/getips start
-
-    if [ -s /etc/vpn-ips.lst ]; then
-        printf "\033[32;1mIP list loaded: %s entries\033[0m\n" "$(grep -c -v -E '^[[:space:]]*$' /etc/vpn-ips.lst)"
-    else
-        printf "\033[31;1mIP list is empty now. It will be downloaded by cron (/etc/init.d/getips start).\033[0m\n"
-    fi
-
-    if crontab -l 2>/dev/null | grep -q /etc/init.d/getips; then
-        printf "\033[32;1mCrontab for IP list already configured\033[0m\n"
-    else
-        crontab -l 2>/dev/null | { cat; echo "$CRON_SCHEDULE /etc/init.d/getips start"; } | crontab -
-        printf "\033[32;1mIgnore this error. This is normal for a new installation\033[0m\n"
-        /etc/init.d/cron restart
-    fi
+    printf "\033[32;1mIP list source: %s\033[0m\n" "$IPS_URL"
 }
 
 add_internal_wg() {
@@ -1143,9 +1129,10 @@ dnsmasqfull
 
 add_dns_resolver
 
-add_getdomains
-
+# список IP спрашивается первым: его URL попадает в единый /etc/init.d/getdomains
 add_ip_list
+
+add_getdomains
 
 printf "\033[32;1mRestart network\033[0m\n"
 /etc/init.d/network restart
