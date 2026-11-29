@@ -2,6 +2,10 @@
 
 #set -x
 
+# Расписание обновления списков доменов и IP (cron): каждые 2 часа.
+# Меняется здесь одной строкой: '0 */2 * * *' / '0 */4 * * *' / '30 3 * * *' и т.п.
+CRON_SCHEDULE='0 */2 * * *'
+
 check_repo() {
     printf "\033[32;1mChecking OpenWrt repo availability...\033[0m\n"
     opkg update | grep -q "Failed to download" && printf "\033[32;1mopkg failed. Check internet or date. Command for force ntp sync: ntpd -p ptbtime1.ptb.de\033[0m\n" && exit 1
@@ -688,7 +692,7 @@ EOF
             printf "\033[32;1mCrontab already configured\033[0m\n"
 
         else
-            crontab -l | { cat; echo "0 */8 * * * /etc/init.d/getdomains start"; } | crontab -
+            crontab -l | { cat; echo "$CRON_SCHEDULE /etc/init.d/getdomains start"; } | crontab -
             printf "\033[32;1mIgnore this error. This is normal for a new installation\033[0m\n"
             /etc/init.d/cron restart
         fi
@@ -820,7 +824,7 @@ EOF
     if crontab -l 2>/dev/null | grep -q /etc/init.d/getips; then
         printf "\033[32;1mCrontab for IP list already configured\033[0m\n"
     else
-        crontab -l 2>/dev/null | { cat; echo "0 */8 * * * /etc/init.d/getips start"; } | crontab -
+        crontab -l 2>/dev/null | { cat; echo "$CRON_SCHEDULE /etc/init.d/getips start"; } | crontab -
         printf "\033[32;1mIgnore this error. This is normal for a new installation\033[0m\n"
         /etc/init.d/cron restart
     fi
