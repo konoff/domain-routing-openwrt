@@ -10,7 +10,8 @@ set -u
 
 SRC_URL=${SRC_URL:-https://raw.githubusercontent.com/konoff/domain-routing-openwrt/master/getdomains.init}
 TARGET=${TARGET:-/etc/init.d/getdomains}
-TMP=/tmp/getdomains.new.$$
+WORK=${WORK:-/tmp}
+TMP="$WORK/getdomains.new.$$"
 
 say() { printf '\033[32;1m%s\033[0m\n' "$*"; }
 err() { printf '\033[31;1m%s\033[0m\n' "$*" >&2; }
