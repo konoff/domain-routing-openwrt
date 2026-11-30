@@ -656,7 +656,7 @@ DOMAINS=$DOMAINS_URL
 IPS_LIST=$IPS_URL
 EOF
     cat << 'EOF' >> /etc/init.d/getdomains
-SCRIPT_VERSION=4.3
+SCRIPT_VERSION=4.4
 
 TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
 STORE_DIR=/etc/getdomains
@@ -726,6 +726,14 @@ wait_dnsmasq() {
         sleep 1
     done
     return 1
+}
+
+# Копия в /etc должна появиться и тогда, когда список не менялся
+sync_store() {
+    [ -n "$DOMAINS" ] || return 0
+    if [ -f "$TARGET_DOMAINS" ] && [ ! -f "$STORE_DOMAINS" ]; then
+        cp -f "$TARGET_DOMAINS" "$STORE_DOMAINS" && log "domains: local copy saved to $STORE_DOMAINS ($(wc -l < "$STORE_DOMAINS") lines)"
+    fi
 }
 
 # Прогрев: сет наполняется только когда dnsmasq реально резолвит домены.
@@ -935,6 +943,7 @@ start() {
     log "getdomains: start (pid $$)"
     t0=$(date +%s)
     restore_domains
+    sync_store
     fetch_domains; d_rc=$?
     fetch_ips; i_rc=$?
     if rebuild_needed; then
@@ -952,6 +961,7 @@ boot() {
     mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
     log "getdomains: boot"
     restore_domains
+    sync_store
     rebuild_set
     exit 0
 }
@@ -962,6 +972,7 @@ force() {
     FORCE=1
     log "getdomains: force (rebuild regardless of changes)"
     restore_domains
+    sync_store
     fetch_domains
     fetch_ips
     rebuild_set
@@ -973,6 +984,7 @@ resync() {
     mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
     log "getdomains: resync (rebuild from local files, no download)"
     restore_domains
+    sync_store
     rebuild_set
     exit 0
 }
