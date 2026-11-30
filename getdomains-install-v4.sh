@@ -656,7 +656,7 @@ DOMAINS=$DOMAINS_URL
 IPS_LIST=$IPS_URL
 EOF
     cat << 'EOF' >> /etc/init.d/getdomains
-SCRIPT_VERSION=4.1
+SCRIPT_VERSION=4.2
 
 TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
 STORE_DIR=/etc/getdomains
@@ -713,6 +713,19 @@ restore_domains() {
     else
         log "domains: no local copy at $STORE_DOMAINS, waiting for download"
     fi
+}
+
+# После рестарта dnsmasq может ещё не слушать 127.0.0.1 - запросы уйдут в пустоту
+wait_dnsmasq() {
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if nslookup localhost 127.0.0.1 >/dev/null 2>&1; then
+            return 0
+        fi
+        i=$((i+1))
+        sleep 1
+    done
+    return 1
 }
 
 # Прогрев: сет наполняется только когда dnsmasq реально резолвит домены
@@ -777,7 +790,14 @@ rebuild_set() {
     if [ -n "$DOMAINS" ] && [ -f "$TARGET_DOMAINS" ]; then
         log "rebuild: restarting dnsmasq to drop cached answers"
         /etc/init.d/dnsmasq restart
-        warmup
+        if wait_dnsmasq; then
+            warmup
+        else
+            log "rebuild: dnsmasq did not answer in 20s, warmup skipped"
+        fi
+        if [ "$(set_count)" -le "$static" ] && [ -s "$TARGET_DOMAINS" ]; then
+            log "rebuild: set has no domain addresses yet - clients will refill it on their next DNS query"
+        fi
     fi
 
     date +%s > "$LAST_REBUILD"
