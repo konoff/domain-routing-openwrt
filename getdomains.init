@@ -6,20 +6,21 @@ START=99
 DOMAINS=__DOMAINS__
 IPS_LIST=__IPS_LIST__
 
-
-# Один скрипт обновляет оба списка:
-#   домены -> /tmp/dnsmasq.d/domains.lst, dnsmasq перезапускается ТОЛЬКО при изменении
-#   IP     -> /etc/vpn-ips.lst,          fw4 reload ТОЛЬКО при изменении
-# Загрузка атомарна: tmp в том же каталоге, проверка содержимого, и только потом mv.
-
 TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
+STORE_DIR=/etc/getdomains
+STORE_DOMAINS=$STORE_DIR/domains.lst
 TARGET_IPS=/etc/vpn-ips.lst
+SET_NAME=vpn_domains
 MIN_DOMAINS=10
 MAX_ATTEMPTS=10
 RETRY_SLEEP=30
 FORCE=0
+# Раз в сутки пересобираем сет даже без изменений: чистит мусор от старых резолвов
+REBUILD_MAX_AGE=86400
+LAST_REBUILD=$STORE_DIR/.last-rebuild
+LOCK_FILE=/var/lock/getdomains.lock
+RE_IP='^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$|^[0-9A-Fa-f:]+(/[0-9]{1,3})?$'
 
-# Печать в консоль (при ручном запуске и из cron) + дубль в syslog.
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
     logger -t getdomains "$*"
@@ -29,7 +30,104 @@ elapsed() {
     echo $(( $(date +%s) - ${1:-0} ))
 }
 
+lock() {
+    mkdir -p /var/lock 2>/dev/null
+    exec 9>"$LOCK_FILE" 2>/dev/null || return 0
+    if ! flock -w 300 9; then
+        log "another instance is running (waited 300s), exit"
+        exit 1
+    fi
+}
+
+set_count() {
+    nft list set inet fw4 "$SET_NAME" 2>/dev/null | \
+        sed -n '/elements = {/,$p' | sed 's/.*elements = {//' | tr ',' '\n' | sed 's/}[[:space:]]*$//' | grep -cE '[0-9a-fA-F:]'
+}
+
+# Авторитетная копия в /etc: после перезагрузки /tmp пуст
+restore_domains() {
+    RESTORED=0
+    [ -n "$DOMAINS" ] || return 0
+    [ -f "$TARGET_DOMAINS" ] && return 0
+    if [ -f "$STORE_DOMAINS" ]; then
+        cp -f "$STORE_DOMAINS" "$TARGET_DOMAINS" && RESTORED=1
+        log "domains: restored from $STORE_DOMAINS ($(wc -l < "$TARGET_DOMAINS") lines)"
+    else
+        log "domains: no local copy at $STORE_DOMAINS, waiting for download"
+    fi
+}
+
+# Прогрев: сет наполняется только когда dnsmasq реально резолвит домены
+warmup() {
+    [ -f "$TARGET_DOMAINS" ] || return 0
+    total=0
+    i=0
+    t0=$(date +%s)
+    while IFS= read -r line; do
+        case "$line" in
+            nftset=/*) ;;
+            *) continue ;;
+        esac
+        d=${line#nftset=/}
+        d=${d%%/*}
+        [ -n "$d" ] || continue
+        total=$((total+1))
+        timeout 5 nslookup "$d" 127.0.0.1 >/dev/null 2>&1 &
+        i=$((i+1))
+        [ $((i % 10)) -eq 0 ] && wait
+    done < "$TARGET_DOMAINS"
+    wait
+    log "warmup: $total domains queried in $(elapsed "$t0")s"
+}
+
+# Полная пересборка сета: flush + статика одной транзакцией, потом прогрев.
+rebuild_set() {
+    t0=$(date +%s)
+    mkdir -p "$STORE_DIR"
+
+    if ! nft list set inet fw4 "$SET_NAME" >/dev/null 2>&1; then
+        log "rebuild: set $SET_NAME not found, reloading firewall"
+        fw4 reload
+        if ! nft list set inet fw4 "$SET_NAME" >/dev/null 2>&1; then
+            log "rebuild: set still missing, giving up"
+            return 1
+        fi
+    fi
+
+    NF="$STORE_DIR/rebuild.nft"
+    {
+        echo "flush set inet fw4 $SET_NAME"
+        if [ -f "$TARGET_IPS" ]; then
+            grep -E "$RE_IP" "$TARGET_IPS" | while IFS= read -r e; do
+                echo "add element inet fw4 $SET_NAME { $e }"
+            done
+        fi
+    } > "$NF"
+
+    static=0
+    [ -f "$TARGET_IPS" ] && static=$(grep -cE "$RE_IP" "$TARGET_IPS")
+
+    if nft -f "$NF"; then
+        log "rebuild: set flushed, $static static entries loaded"
+        rm -f "$NF"
+    else
+        log "rebuild: nft -f failed, falling back to fw4 reload"
+        rm -f "$NF"
+        fw4 reload
+    fi
+
+    if [ -n "$DOMAINS" ] && [ -f "$TARGET_DOMAINS" ]; then
+        log "rebuild: restarting dnsmasq to drop cached answers"
+        /etc/init.d/dnsmasq restart
+        warmup
+    fi
+
+    date +%s > "$LAST_REBUILD"
+    log "rebuild: done in $(elapsed "$t0")s, set has $(set_count) entries"
+}
+
 fetch_domains() {
+    DOMAINS_CHANGED=0
     [ -n "$DOMAINS" ] || return 0
     TMP="$TARGET_DOMAINS.tmp.$$"
     i=0
@@ -44,14 +142,14 @@ fetch_domains() {
             log "domains: got $size bytes, $lines lines (attempt $i, $(elapsed "$t0")s)"
             if [ "$lines" -ge "$MIN_DOMAINS" ] && dnsmasq --conf-file="$TMP" --test >/dev/null 2>&1; then
                 if [ "$FORCE" != "1" ] && [ -f "$TARGET_DOMAINS" ] && cmp -s "$TMP" "$TARGET_DOMAINS"; then
-                    log "domains: unchanged ($lines lines), dnsmasq not restarted"
+                    log "domains: unchanged ($lines lines)"
                 else
                     OLD_LINES=0
                     [ -f "$TARGET_DOMAINS" ] && OLD_LINES=$(wc -l < "$TARGET_DOMAINS")
                     mv -f "$TMP" "$TARGET_DOMAINS"
-                    log "domains: updated ($OLD_LINES -> $lines lines), restarting dnsmasq"
-                    /etc/init.d/dnsmasq restart
-                    log "domains: dnsmasq restarted"
+                    cp -f "$TARGET_DOMAINS" "$STORE_DOMAINS"
+                    log "domains: updated ($OLD_LINES -> $lines lines), saved to $STORE_DOMAINS"
+                    DOMAINS_CHANGED=1
                 fi
                 rm -f "$TMP" "$TMP.lf"
                 return 0
@@ -70,13 +168,10 @@ fetch_domains() {
     return 1
 }
 
-# Список IP: пустой файл - законное состояние "статических адресов нет",
-# поэтому проверяется формат строк, а не их количество.
 fetch_ips() {
+    IPS_CHANGED=0
     [ -n "$IPS_LIST" ] || return 0
     TMP="$TARGET_IPS.tmp.$$"
-    OLD="$TARGET_IPS.old.$$"
-    RE_IP='^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$|^[0-9A-Fa-f:]+(/[0-9]{1,3})?$'
     i=0
     log "ips: start, $IPS_LIST"
     while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
@@ -90,27 +185,19 @@ fetch_ips() {
             log "ips: got $size bytes, ${entries:-0} entries, ${bad:-0} bad lines (attempt $i, $(elapsed "$t0")s)"
             if [ "${bad:-0}" -eq 0 ]; then
                 if [ "$FORCE" != "1" ] && [ -f "$TARGET_IPS" ] && cmp -s "$TMP" "$TARGET_IPS"; then
-                    log "ips: unchanged (${entries:-0} entries), fw4 not reloaded"
+                    log "ips: unchanged (${entries:-0} entries)"
                 else
-                    cp -f "$TARGET_IPS" "$OLD" 2>/dev/null || : > "$OLD"
                     if [ -s "$TMP" ]; then
-                        added=$(grep -v -x -F -f "$OLD" "$TMP" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
-                        removed=$(grep -v -x -F -f "$TMP" "$OLD" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
+                        added=$(grep -v -x -F -f "$TARGET_IPS" "$TMP" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
                     else
                         added=''
-                        removed=$(grep -E "$RE_IP" "$OLD" 2>/dev/null | tr '\n' ' ')
                     fi
+                    removed=$(grep -v -x -F -f "$TMP" "$TARGET_IPS" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
                     mv -f "$TMP" "$TARGET_IPS"
                     [ -n "$added" ] && log "ips: added ${added% }"
                     [ -n "$removed" ] && log "ips: removed ${removed% }"
-                    if [ "${entries:-0}" -eq 0 ]; then
-                        log "ips: list is empty, all static addresses removed, reloading firewall"
-                    else
-                        log "ips: updated (${entries:-0} entries), reloading firewall"
-                    fi
-                    fw4 reload
-                    log "ips: firewall reloaded"
-                    rm -f "$OLD"
+                    log "ips: updated (${entries:-0} entries)"
+                    IPS_CHANGED=1
                 fi
                 rm -f "$TMP" "$TMP.lf"
                 return 0
@@ -119,7 +206,7 @@ fetch_ips() {
         else
             log "ips: download failed (attempt $i/$MAX_ATTEMPTS)"
         fi
-        rm -f "$TMP" "$TMP.lf" "$OLD"
+        rm -f "$TMP" "$TMP.lf"
         if [ "$i" -lt "$MAX_ATTEMPTS" ]; then
             log "ips: retry in ${RETRY_SLEEP}s"
             sleep $RETRY_SLEEP
@@ -129,59 +216,127 @@ fetch_ips() {
     return 1
 }
 
-start () {
-    mkdir -p /tmp/dnsmasq.d
+rebuild_needed() {
+    [ "$FORCE" = "1" ] && return 0
+    [ "${RESTORED:-0}" = "1" ] && return 0
+    [ "${DOMAINS_CHANGED:-0}" = "1" ] && return 0
+    [ "${IPS_CHANGED:-0}" = "1" ] && return 0
+    if [ ! -f "$LAST_REBUILD" ]; then
+        return 0
+    fi
+    last=$(cat "$LAST_REBUILD" 2>/dev/null)
+    case "$last" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    age=$(( $(date +%s) - last ))
+    if [ "$age" -ge "$REBUILD_MAX_AGE" ]; then
+        log "rebuild: last rebuild ${age}s ago (limit $REBUILD_MAX_AGE), refreshing"
+        return 0
+    fi
+    return 1
+}
+
+start() {
+    lock
+    mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
     log "getdomains: start (pid $$)"
     t0=$(date +%s)
+    restore_domains
     fetch_domains; d_rc=$?
     fetch_ips; i_rc=$?
+    if rebuild_needed; then
+        rebuild_set
+    else
+        log "no changes, set left as is (build age $(( $(date +%s) - $(cat "$LAST_REBUILD" 2>/dev/null || echo 0) ))s)"
+    fi
     log "getdomains: done in $(elapsed "$t0")s (domains rc=$d_rc, ips rc=$i_rc)"
     exit 0
 }
 
-# force: скачать списки и применить их принудительно (сравнение с текущими файлами
-# игнорируется), сервисы перезапускаются даже если содержимое не изменилось.
+# При загрузке сеть может быть не готова: только локальная копия и пересборка
+boot() {
+    lock
+    mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
+    log "getdomains: boot"
+    restore_domains
+    rebuild_set
+    exit 0
+}
+
 force() {
-    mkdir -p /tmp/dnsmasq.d
+    lock
+    mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
     FORCE=1
-    log "getdomains: force (update and apply regardless of changes)"
-    t0=$(date +%s)
-    fetch_domains; d_rc=$?
-    fetch_ips; i_rc=$?
-    if [ "$d_rc" -ne 0 ] && [ -n "$DOMAINS" ]; then
-        log "force: domains not updated, restarting dnsmasq from $TARGET_DOMAINS"
-        /etc/init.d/dnsmasq restart
-    fi
-    if [ "$i_rc" -ne 0 ]; then
-        log "force: ip list not updated, reloading firewall from $TARGET_IPS"
-        fw4 reload
-    fi
-    log "getdomains: force done in $(elapsed "$t0")s (domains rc=$d_rc, ips rc=$i_rc)"
+    log "getdomains: force (rebuild regardless of changes)"
+    restore_domains
+    fetch_domains
+    fetch_ips
+    rebuild_set
     exit 0
 }
 
-# resync: ничего не качать - применить то, что уже лежит в файлах.
-# Нужен, когда файл правили руками или сет в fw4 разъехался с файлом.
 resync() {
-    log "getdomains: resync (apply local files, no download)"
-    if [ -n "$DOMAINS" ] && [ -f "$TARGET_DOMAINS" ]; then
-        log "resync: restarting dnsmasq ($TARGET_DOMAINS)"
-        /etc/init.d/dnsmasq restart
-    fi
-    if [ -f "$TARGET_IPS" ]; then
-        log "resync: reloading firewall ($TARGET_IPS)"
-        fw4 reload
-    else
-        log "resync: $TARGET_IPS not found, firewall not reloaded"
-    fi
-    log "getdomains: resync done"
+    lock
+    mkdir -p /tmp/dnsmasq.d "$STORE_DIR"
+    log "getdomains: resync (rebuild from local files, no download)"
+    restore_domains
+    rebuild_set
     exit 0
 }
 
-EXTRA_COMMANDS="showlog force resync"
+check() {
+    lock
+    drift=0
+    log "check: comparing state with lists"
+    static_total=0
+    [ -f "$TARGET_IPS" ] && static_total=$(grep -cE "$RE_IP" "$TARGET_IPS" 2>/dev/null)
+    log "check: set has $(set_count) entries, static in file: ${static_total:-0}"
+
+    if [ -n "$DOMAINS" ]; then
+        C="$STORE_DIR/check.dom.$$"
+        if curl -sSf -L -m 30 "$DOMAINS" -o "$C" 2>/dev/null; then
+            tr -d '\r' < "$C" > "$C.lf" && mv -f "$C.lf" "$C"
+            if cmp -s "$C" "$TARGET_DOMAINS"; then
+                log "check: domains match repository ($(wc -l < "$C") lines)"
+            else
+                log "check: DRIFT domains: $TARGET_DOMAINS differs from repository"
+                drift=1
+            fi
+        else
+            log "check: domains list unavailable, comparison skipped"
+        fi
+        rm -f "$C" "$C.lf"
+    fi
+
+    missing=0
+    if [ -f "$TARGET_IPS" ]; then
+        L="$STORE_DIR/check.ips.$$"
+        grep -E "$RE_IP" "$TARGET_IPS" > "$L" 2>/dev/null
+        while IFS= read -r e; do
+            [ -n "$e" ] || continue
+            if ! nft get element inet fw4 "$SET_NAME" { "$e" } >/dev/null 2>&1; then
+                log "check: DRIFT missing in set: $e"
+                missing=$((missing+1))
+            fi
+        done < "$L"
+        rm -f "$L"
+        [ "$missing" -eq 0 ] && log "check: all static entries present in set"
+        [ "$missing" -gt 0 ] && drift=1
+    fi
+
+    if [ "$drift" -eq 0 ]; then
+        log "check: no drift"
+    else
+        log "check: drift detected, run 'resync' or 'force'"
+    fi
+    exit "$drift"
+}
+
+EXTRA_COMMANDS="showlog check force resync"
 EXTRA_HELP="        showlog         Show last 50 getdomains lines from logread
-        force           Download and apply lists even if unchanged, restart services
-        resync          Apply local files as is: restart dnsmasq, reload fw4"
+        check           Compare files and nft set with repository, exit 1 on drift
+        force           Download lists and rebuild the set regardless of changes
+        resync          Rebuild the set from local files, no download"
 showlog() {
     logread -e getdomains | tail -n 50
 }
