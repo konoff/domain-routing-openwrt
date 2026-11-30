@@ -667,6 +667,7 @@ TARGET_IPS=/etc/vpn-ips.lst
 MIN_DOMAINS=10
 MAX_ATTEMPTS=10
 RETRY_SLEEP=30
+FORCE=0
 
 # Печать в консоль (при ручном запуске и из cron) + дубль в syslog.
 log() {
@@ -692,7 +693,7 @@ fetch_domains() {
             lines=$(wc -l < "$TMP")
             log "domains: got $size bytes, $lines lines (attempt $i, $(elapsed "$t0")s)"
             if [ "$lines" -ge "$MIN_DOMAINS" ] && dnsmasq --conf-file="$TMP" --test >/dev/null 2>&1; then
-                if [ -f "$TARGET_DOMAINS" ] && cmp -s "$TMP" "$TARGET_DOMAINS"; then
+                if [ "$FORCE" != "1" ] && [ -f "$TARGET_DOMAINS" ] && cmp -s "$TMP" "$TARGET_DOMAINS"; then
                     log "domains: unchanged ($lines lines), dnsmasq not restarted"
                 else
                     OLD_LINES=0
@@ -738,7 +739,7 @@ fetch_ips() {
             bad=$(grep -c -v -E "$RE_IP|^[[:space:]]*#|^[[:space:]]*$" "$TMP")
             log "ips: got $size bytes, ${entries:-0} entries, ${bad:-0} bad lines (attempt $i, $(elapsed "$t0")s)"
             if [ "${bad:-0}" -eq 0 ]; then
-                if [ -f "$TARGET_IPS" ] && cmp -s "$TMP" "$TARGET_IPS"; then
+                if [ "$FORCE" != "1" ] && [ -f "$TARGET_IPS" ] && cmp -s "$TMP" "$TARGET_IPS"; then
                     log "ips: unchanged (${entries:-0} entries), fw4 not reloaded"
                 else
                     cp -f "$TARGET_IPS" "$OLD" 2>/dev/null || : > "$OLD"
@@ -788,8 +789,49 @@ start () {
     exit 0
 }
 
-EXTRA_COMMANDS="showlog"
-EXTRA_HELP="        showlog Show last 50 getdomains lines from logread"
+# force: скачать списки и применить их принудительно (сравнение с текущими файлами
+# игнорируется), сервисы перезапускаются даже если содержимое не изменилось.
+force() {
+    mkdir -p /tmp/dnsmasq.d
+    FORCE=1
+    log "getdomains: force (update and apply regardless of changes)"
+    t0=$(date +%s)
+    fetch_domains; d_rc=$?
+    fetch_ips; i_rc=$?
+    if [ "$d_rc" -ne 0 ] && [ -n "$DOMAINS" ]; then
+        log "force: domains not updated, restarting dnsmasq from $TARGET_DOMAINS"
+        /etc/init.d/dnsmasq restart
+    fi
+    if [ "$i_rc" -ne 0 ]; then
+        log "force: ip list not updated, reloading firewall from $TARGET_IPS"
+        fw4 reload
+    fi
+    log "getdomains: force done in $(elapsed "$t0")s (domains rc=$d_rc, ips rc=$i_rc)"
+    exit 0
+}
+
+# resync: ничего не качать - применить то, что уже лежит в файлах.
+# Нужен, когда файл правили руками или сет в fw4 разъехался с файлом.
+resync() {
+    log "getdomains: resync (apply local files, no download)"
+    if [ -n "$DOMAINS" ] && [ -f "$TARGET_DOMAINS" ]; then
+        log "resync: restarting dnsmasq ($TARGET_DOMAINS)"
+        /etc/init.d/dnsmasq restart
+    fi
+    if [ -f "$TARGET_IPS" ]; then
+        log "resync: reloading firewall ($TARGET_IPS)"
+        fw4 reload
+    else
+        log "resync: $TARGET_IPS not found, firewall not reloaded"
+    fi
+    log "getdomains: resync done"
+    exit 0
+}
+
+EXTRA_COMMANDS="showlog force resync"
+EXTRA_HELP="        showlog         Show last 50 getdomains lines from logread
+        force           Download and apply lists even if unchanged, restart services
+        resync          Apply local files as is: restart dnsmasq, reload fw4"
 showlog() {
     logread -e getdomains | tail -n 50
 }
