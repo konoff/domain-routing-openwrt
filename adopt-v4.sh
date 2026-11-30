@@ -21,7 +21,7 @@ IPS_FILE=/etc/vpn-ips.lst
 HOTPLUG=/etc/hotplug.d/iface/30-vpnroute
 WORK=${WORK:-/tmp}
 DRY=${DRY:-0}
-WANT_VER=${WANT_VER:-4.2}
+WANT_VER=${WANT_VER:-4.3}
 TS=$(date +%Y%m%d-%H%M%S)
 CHANGED=0
 

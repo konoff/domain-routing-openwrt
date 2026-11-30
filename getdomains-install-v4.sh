@@ -656,7 +656,7 @@ DOMAINS=$DOMAINS_URL
 IPS_LIST=$IPS_URL
 EOF
     cat << 'EOF' >> /etc/init.d/getdomains
-SCRIPT_VERSION=4.2
+SCRIPT_VERSION=4.3
 
 TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
 STORE_DIR=/etc/getdomains
@@ -728,9 +728,16 @@ wait_dnsmasq() {
     return 1
 }
 
-# Прогрев: сет наполняется только когда dnsmasq реально резолвит домены
+# Прогрев: сет наполняется только когда dnsmasq реально резолвит домены.
+# На этого роутера нет утилиты timeout, поэтому вызовы идут с & и wait пачками.
 warmup() {
     [ -f "$TARGET_DOMAINS" ] || return 0
+    if command -v nslookup >/dev/null 2>&1 || [ -x /usr/bin/nslookup ]; then
+        :
+    else
+        log "warmup: nslookup не найден, пропускаю прогрев"
+        return 0
+    fi
     total=0
     i=0
     t0=$(date +%s)
@@ -743,9 +750,17 @@ warmup() {
         d=${d%%/*}
         [ -n "$d" ] || continue
         total=$((total+1))
-        timeout 5 nslookup "$d" 127.0.0.1 >/dev/null 2>&1 &
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 nslookup "$d" 127.0.0.1 >/dev/null 2>&1 &
+        else
+            nslookup "$d" 127.0.0.1 >/dev/null 2>&1 &
+        fi
         i=$((i+1))
         [ $((i % 10)) -eq 0 ] && wait
+        if [ $(( $(date +%s) - t0 )) -gt 90 ]; then
+            log "warmup: слишком долго, останавливаюсь на $total доменах"
+            break
+        fi
     done < "$TARGET_DOMAINS"
     wait
     log "warmup: $total domains queried in $(elapsed "$t0")s"
