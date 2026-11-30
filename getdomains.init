@@ -1,0 +1,146 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+
+# Подставьте свои значения (или замените их sed-ом при обновлении существующей установки).
+DOMAINS=__DOMAINS__
+IPS_LIST=__IPS_LIST__
+
+
+# Один скрипт обновляет оба списка:
+#   домены -> /tmp/dnsmasq.d/domains.lst, dnsmasq перезапускается ТОЛЬКО при изменении
+#   IP     -> /etc/vpn-ips.lst,          fw4 reload ТОЛЬКО при изменении
+# Загрузка атомарна: tmp в том же каталоге, проверка содержимого, и только потом mv.
+
+TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
+TARGET_IPS=/etc/vpn-ips.lst
+MIN_DOMAINS=10
+MAX_ATTEMPTS=10
+RETRY_SLEEP=30
+
+# Печать в консоль (при ручном запуске и из cron) + дубль в syslog.
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    logger -t getdomains "$*"
+}
+
+elapsed() {
+    echo $(( $(date +%s) - ${1:-0} ))
+}
+
+fetch_domains() {
+    [ -n "$DOMAINS" ] || return 0
+    TMP="$TARGET_DOMAINS.tmp.$$"
+    i=0
+    log "domains: start, $DOMAINS"
+    while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
+        i=$((i+1))
+        t0=$(date +%s)
+        if curl -sSf -L --retry 2 -m 30 "$DOMAINS" -o "$TMP"; then
+            tr -d '\r' < "$TMP" > "$TMP.lf" && mv -f "$TMP.lf" "$TMP"
+            size=$(wc -c < "$TMP")
+            lines=$(wc -l < "$TMP")
+            log "domains: got $size bytes, $lines lines (attempt $i, $(elapsed "$t0")s)"
+            if [ "$lines" -ge "$MIN_DOMAINS" ] && dnsmasq --conf-file="$TMP" --test >/dev/null 2>&1; then
+                if [ -f "$TARGET_DOMAINS" ] && cmp -s "$TMP" "$TARGET_DOMAINS"; then
+                    log "domains: unchanged ($lines lines), dnsmasq not restarted"
+                else
+                    OLD_LINES=0
+                    [ -f "$TARGET_DOMAINS" ] && OLD_LINES=$(wc -l < "$TARGET_DOMAINS")
+                    mv -f "$TMP" "$TARGET_DOMAINS"
+                    log "domains: updated ($OLD_LINES -> $lines lines), restarting dnsmasq"
+                    /etc/init.d/dnsmasq restart
+                    log "domains: dnsmasq restarted"
+                fi
+                rm -f "$TMP" "$TMP.lf"
+                return 0
+            fi
+            log "domains: rejected ($lines lines, need >= $MIN_DOMAINS, or dnsmasq --test failed), attempt $i/$MAX_ATTEMPTS"
+        else
+            log "domains: download failed (attempt $i/$MAX_ATTEMPTS)"
+        fi
+        rm -f "$TMP" "$TMP.lf"
+        if [ "$i" -lt "$MAX_ATTEMPTS" ]; then
+            log "domains: retry in ${RETRY_SLEEP}s"
+            sleep $RETRY_SLEEP
+        fi
+    done
+    log "domains: giving up after $MAX_ATTEMPTS attempts, previous list kept"
+    return 1
+}
+
+# Список IP: пустой файл - законное состояние "статических адресов нет",
+# поэтому проверяется формат строк, а не их количество.
+fetch_ips() {
+    [ -n "$IPS_LIST" ] || return 0
+    TMP="$TARGET_IPS.tmp.$$"
+    OLD="$TARGET_IPS.old.$$"
+    RE_IP='^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$|^[0-9A-Fa-f:]+(/[0-9]{1,3})?$'
+    i=0
+    log "ips: start, $IPS_LIST"
+    while [ "$i" -lt "$MAX_ATTEMPTS" ]; do
+        i=$((i+1))
+        t0=$(date +%s)
+        if curl -sSf -L --retry 2 -m 30 "$IPS_LIST" -o "$TMP"; then
+            tr -d '\r' < "$TMP" > "$TMP.lf" && mv -f "$TMP.lf" "$TMP"
+            size=$(wc -c < "$TMP")
+            entries=$(grep -c -E "$RE_IP" "$TMP")
+            bad=$(grep -c -v -E "$RE_IP|^[[:space:]]*#|^[[:space:]]*$" "$TMP")
+            log "ips: got $size bytes, ${entries:-0} entries, ${bad:-0} bad lines (attempt $i, $(elapsed "$t0")s)"
+            if [ "${bad:-0}" -eq 0 ]; then
+                if [ -f "$TARGET_IPS" ] && cmp -s "$TMP" "$TARGET_IPS"; then
+                    log "ips: unchanged (${entries:-0} entries), fw4 not reloaded"
+                else
+                    cp -f "$TARGET_IPS" "$OLD" 2>/dev/null || : > "$OLD"
+                    if [ -s "$TMP" ]; then
+                        added=$(grep -v -x -F -f "$OLD" "$TMP" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
+                        removed=$(grep -v -x -F -f "$TMP" "$OLD" 2>/dev/null | grep -E "$RE_IP" | tr '\n' ' ')
+                    else
+                        added=''
+                        removed=$(grep -E "$RE_IP" "$OLD" 2>/dev/null | tr '\n' ' ')
+                    fi
+                    mv -f "$TMP" "$TARGET_IPS"
+                    [ -n "$added" ] && log "ips: added ${added% }"
+                    [ -n "$removed" ] && log "ips: removed ${removed% }"
+                    if [ "${entries:-0}" -eq 0 ]; then
+                        log "ips: list is empty, all static addresses removed, reloading firewall"
+                    else
+                        log "ips: updated (${entries:-0} entries), reloading firewall"
+                    fi
+                    fw4 reload
+                    log "ips: firewall reloaded"
+                    rm -f "$OLD"
+                fi
+                rm -f "$TMP" "$TMP.lf"
+                return 0
+            fi
+            log "ips: rejected (${bad:-0} bad lines, expected ip/cidr or #comment), attempt $i/$MAX_ATTEMPTS"
+        else
+            log "ips: download failed (attempt $i/$MAX_ATTEMPTS)"
+        fi
+        rm -f "$TMP" "$TMP.lf" "$OLD"
+        if [ "$i" -lt "$MAX_ATTEMPTS" ]; then
+            log "ips: retry in ${RETRY_SLEEP}s"
+            sleep $RETRY_SLEEP
+        fi
+    done
+    log "ips: giving up after $MAX_ATTEMPTS attempts, previous list kept"
+    return 1
+}
+
+start () {
+    mkdir -p /tmp/dnsmasq.d
+    log "getdomains: start (pid $$)"
+    t0=$(date +%s)
+    fetch_domains; d_rc=$?
+    fetch_ips; i_rc=$?
+    log "getdomains: done in $(elapsed "$t0")s (domains rc=$d_rc, ips rc=$i_rc)"
+    exit 0
+}
+
+EXTRA_COMMANDS="showlog"
+EXTRA_HELP="        showlog Show last 50 getdomains lines from logread"
+showlog() {
+    logread -e getdomains | tail -n 50
+}
+
