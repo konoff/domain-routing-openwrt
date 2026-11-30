@@ -656,6 +656,8 @@ DOMAINS=$DOMAINS_URL
 IPS_LIST=$IPS_URL
 EOF
     cat << 'EOF' >> /etc/init.d/getdomains
+SCRIPT_VERSION=4.1
+
 TARGET_DOMAINS=/tmp/dnsmasq.d/domains.lst
 STORE_DIR=/etc/getdomains
 STORE_DOMAINS=$STORE_DIR/domains.lst
@@ -680,13 +682,19 @@ elapsed() {
     echo $(( $(date +%s) - ${1:-0} ))
 }
 
+# busybox flock не поддерживает -w, поэтому ждём вручную
 lock() {
     mkdir -p /var/lock 2>/dev/null
     exec 9>"$LOCK_FILE" 2>/dev/null || return 0
-    if ! flock -w 300 9; then
-        log "another instance is running (waited 300s), exit"
-        exit 1
-    fi
+    i=0
+    while ! flock -n 9; do
+        i=$((i+1))
+        if [ "$i" -gt 30 ]; then
+            log "another instance is running for 300s, exit"
+            exit 1
+        fi
+        sleep 10
+    done
 }
 
 set_count() {
