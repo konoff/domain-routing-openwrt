@@ -29,7 +29,7 @@ DOMAINS="api.themoviedb.org image.tmdb.org themoviedb.org www.themoviedb.org"
 
 # пути вынесены в переменные - так скрипт можно прогнать в тесте с заглушками
 DNSMASQ_INIT=${DNSMASQ_INIT:-/etc/init.d/dnsmasq}
-DNSMASQ_CONF_GLOB=${DNSMASQ_CONF_GLOB:-"/var/etc/dnsmasq.conf.* /etc/dnsmasq.conf"}
+DNSMASQ_CONF_GLOB=${DNSMASQ_CONF_GLOB:-"/etc/dnsmasq.conf /var/etc/dnsmasq.conf.* /tmp/etc/dnsmasq.conf* /tmp/dnsmasq.d/*"}
 RESOLVER=${RESOLVER:-127.0.0.1}
 
 DRY_RUN=0
@@ -150,20 +150,46 @@ verify() {
     return $_fail
 }
 
-# предупредить, если домены не в nftset - тогда туннеля для них не будет
-check_nftset() {
-    _found=0
+# проверка маршрута: попал ли адрес домена в nft-сет туннеля
+nftset_lines() {
     for _f in $DNSMASQ_CONF_GLOB; do
         [ -f "$_f" ] || continue
-        if grep -qsE 'nftset=.*(tmdb|themoviedb)' "$_f"; then _found=1; break; fi
+        grep -h 'nftset=' "$_f" 2>/dev/null
     done
-    if [ "$_found" = 1 ]; then
-        say "nftset для TMDb в конфиге dnsmasq есть - маршрут в туннель подхватится"
-    else
-        warn "ВНИМАНИЕ: в конфиге dnsmasq нет nftset= для themoviedb."
-        warn "DNS будет честным, но трафик пойдёт напрямую - постеры могут не качаться."
-        warn "Проверьте, что nfset.lst применён проектом getdomains."
-    fi
+}
+
+# печатает "family table set" для домена или ничего, если правила нет
+set_of_domain() {
+    _line=$(nftset_lines | grep -F "/$1/" | head -n 1)
+    [ -n "$_line" ] || return 1
+    echo "$_line" | sed 's/^[^#]*#//; s/#/ /g'
+}
+
+check_routing() {
+    _fail=0
+    say "Маршрут TMDb в туннель (по nft-сету):"
+    for _d in $DOMAINS; do
+        _spec=$(set_of_domain "$_d") || {
+            warn "  $_d - нет nftset= в конфиге dnsmasq"
+            _fail=1; continue
+        }
+        set -- $_spec
+        _fam=$1; _tab=$2; _set=$3
+        _ip=$(resolve_v4 "$_d" | head -n 1)
+        if [ -z "$_ip" ]; then
+            err "  $_d - нет DNS-ответа"
+            _fail=1; continue
+        fi
+        if ! command -v nft >/dev/null 2>&1; then
+            warn "  $_d -> $_ip (нет nft, принадлежность к $_set не проверить)"
+        elif nft list set "$_fam" "$_tab" "$_set" 2>/dev/null | grep -qF "$_ip"; then
+            say "  $_d -> $_ip (в туннеле, $_set)"
+        else
+            warn "  $_d -> $_ip (не в $_set - пойдёт напрямую)"
+            _fail=1
+        fi
+    done
+    return $_fail
 }
 
 # --- основной ход -----------------------------------------------------------
@@ -184,7 +210,7 @@ fi
 
 if [ "$DRY_RUN" = 1 ]; then
     say "Режим --dry-run: uci commit и перезапуск не выполнялись"
-    check_nftset
+    check_routing || true
     if verify; then
         say "Сейчас TMDb уже резолвится настоящими адресами."
     else
@@ -210,7 +236,7 @@ if [ "$DO_REMOVE" = 1 ]; then
     exit 0
 fi
 
-check_nftset
+if check_routing; then say "Все домены TMDb маршрутизируются в туннель."; else warn "Часть доменов TMDb пойдёт напрямую - постеры могут не качаться."; fi
 if verify; then
     say "Готово: TMDb резолвится настоящими адресами."
     exit 0
