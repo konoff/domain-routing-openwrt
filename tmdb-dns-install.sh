@@ -189,6 +189,11 @@ check_routing() {
             _fail=1
         fi
     done
+    if [ "$_fail" = 1 ]; then
+        warn "Если домен - CNAME на CDN (image.tmdb.org -> *.cloudfront.net),"
+        warn "nftset его адреса не поймает: dnsmasq кладёт в сет только A-записи"
+        warn "самого домена, без CNAME-цели. Прямой путь при этом обычно работает."
+    fi
     return $_fail
 }
 
