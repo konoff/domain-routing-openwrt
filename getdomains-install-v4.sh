@@ -11,6 +11,48 @@ check_repo() {
     opkg update | grep -q "Failed to download" && printf "\033[32;1mopkg failed. Check internet or date. Command for force ntp sync: ntpd -p ptbtime1.ptb.de\033[0m\n" && exit 1
 }
 
+# Зеркало пакетов: из РФ downloads.openwrt.org часто тормозит или недоступен, а установщик
+# начинается с opkg update. Первый вопрос — переключить ли фиды на зеркало tuna (так сделано
+# на домашнем роутере). Оригинал сохраняется в .bak (один раз), повторный выбор не дублирует.
+MIRROR_URL=${MIRROR_URL:-https://mirrors.tuna.tsinghua.edu.cn/openwrt}
+FEEDS_FILE=${FEEDS_FILE:-/etc/opkg/distfeeds.conf}
+
+use_mirror() {
+    [ -f "$FEEDS_FILE" ] || return 0
+    if grep -q "mirrors\.tuna\.tsinghua\.edu\.cn" "$FEEDS_FILE"; then
+        printf "\033[32;1mopkg feeds already use the tuna mirror\033[0m\n"
+        return 0
+    fi
+    echo "Switch opkg feeds to the mirror $MIRROR_URL ?"
+    echo "downloads.openwrt.org is often slow or unreachable from Russia, and opkg update goes first."
+    echo "Select:"
+    echo "1) No [Default]"
+    echo "2) Yes, switch to the mirror (original saved to $FEEDS_FILE.bak)"
+
+    while true; do
+    read -r -p '' MIRROR_SWITCH
+        case "$MIRROR_SWITCH" in
+        1|"")
+            echo "Skipped"
+            break
+            ;;
+
+        2)
+            [ -f "$FEEDS_FILE.bak" ] || cp "$FEEDS_FILE" "$FEEDS_FILE.bak"
+            sed -i -e "s#https://downloads\.openwrt\.org/#$MIRROR_URL/#g" \
+                -e "s#http://downloads\.openwrt\.org/#$MIRROR_URL/#g" "$FEEDS_FILE"
+            if grep -q "downloads\.openwrt\.org" "$FEEDS_FILE"; then
+                printf "\033[31;1mSome feeds still point to downloads.openwrt.org, check $FEEDS_FILE\033[0m\n"
+            else
+                printf "\033[32;1mFeeds switched to $MIRROR_URL (backup: $FEEDS_FILE.bak)\033[0m\n"
+            fi
+            break
+            ;;
+
+        esac
+    done
+}
+
 route_vpn () {
     if [ "$TUNNEL" == wg ]; then
 cat << EOF > /etc/hotplug.d/iface/30-vpnroute
@@ -1417,6 +1459,8 @@ if [ "$VERSION_ID" -ne 23 ]; then
 fi
 
 printf "\033[31;1mAll actions performed here cannot be rolled back automatically.\033[0m\n"
+
+use_mirror
 
 check_repo
 

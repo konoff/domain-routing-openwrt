@@ -9,8 +9,10 @@ Shell скрипт и [роль для Ansible](https://galaxy.ansible.com/ui/st
 
 # Скрипт для установки
 ```
-sh <(wget -O - https://raw.githubusercontent.com/konoff/domain-routing-openwrt/master/getdomains-install.sh)
+sh <(wget -O - https://raw.githubusercontent.com/konoff/domain-routing-openwrt/master/getdomains-install-v4.sh)
 ```
+
+Первый вопрос установщика v4 — переключить ли фиды `opkg` (`/etc/opkg/distfeeds.conf`) с `downloads.openwrt.org` на зеркало `mirrors.tuna.tsinghua.edu.cn/openwrt`: из РФ официальный сервер часто тормозит, а установка начинается с `opkg update`. Оригинал сохраняется в `distfeeds.conf.bak`; если фиды уже на зеркале, вопрос пропускается.
 
 ## AmneziaWG
 Через этот скрипт можно установить Amnezia wireguard. Скрипт проверяет наличие пакетов под вашу платформу в [стороннем репозитории](https://github.com/Slava-Shchipunov/awg-openwrt/releases), так как в официальном репозитории OpenWRT они отсутствуют, и автоматически их устанавливает.
