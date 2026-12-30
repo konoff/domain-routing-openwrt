@@ -17,12 +17,57 @@ check_repo() {
 MIRROR_URL=${MIRROR_URL:-https://mirrors.tuna.tsinghua.edu.cn/openwrt}
 FEEDS_FILE=${FEEDS_FILE:-/etc/opkg/distfeeds.conf}
 
+# Доступность URL (без скачивания тела): печатает хост, статус и время; rc=0 если ответил 200.
+probe_url() {
+    _u=$1
+    _host=$(echo "$_u" | sed -e 's#^[a-z]*://##' -e 's#/.*##')
+    _t0=$(date +%s)
+    if command -v curl >/dev/null 2>&1; then
+        _code=$(curl -sL -m 8 -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null)
+        if [ "$_code" = "200" ]; then _ok=0; else _ok=1; fi
+        _info="HTTP ${_code:-000}"
+    else
+        if wget -q -T 8 -O /dev/null "$_u" 2>/dev/null; then _ok=0; _info="HTTP 200"; else _ok=1; _info="timeout/error"; fi
+    fi
+    _dt=$(( $(date +%s) - _t0 ))
+    if [ "$_ok" = 0 ]; then
+        printf "  %-32s \033[32mOK\033[0m         %s, %ss\n" "$_host" "$_info" "$_dt"
+    else
+        printf "  %-32s \033[31mUNREACHABLE\033[0m %s, %ss\n" "$_host" "$_info" "$_dt"
+    fi
+    return $_ok
+}
+
 use_mirror() {
     [ -f "$FEEDS_FILE" ] || return 0
-    if grep -q "mirrors\.tuna\.tsinghua\.edu\.cn" "$FEEDS_FILE"; then
+    ALREADY=0
+    grep -q "mirrors\.tuna\.tsinghua\.edu\.cn" "$FEEDS_FILE" && ALREADY=1
+
+    # каталог первого фида: один и тот же путь на официальном сервере и на зеркале
+    FEED_URL=$(awk '/^src/ { for (i = 1; i <= NF; i++) if ($i ~ /^https?:\/\//) { print $i; exit } }' "$FEEDS_FILE")
+    MIRROR_FEED_URL=$(echo "$FEED_URL" | sed -e "s#https://downloads\.openwrt\.org/#$MIRROR_URL/#" -e "s#http://downloads\.openwrt\.org/#$MIRROR_URL/#")
+    OFFICIAL_OK=1; MIRROR_OK=1
+    if [ -n "$FEED_URL" ]; then
+        echo "Checking package repos (opkg feeds)..."
+        if [ "$ALREADY" = 1 ]; then
+            probe_url "$FEED_URL"
+        else
+            probe_url "$FEED_URL"; OFFICIAL_OK=$?
+            probe_url "$MIRROR_FEED_URL"; MIRROR_OK=$?
+        fi
+    fi
+
+    if [ "$ALREADY" = 1 ]; then
         printf "\033[32;1mopkg feeds already use the tuna mirror\033[0m\n"
         return 0
     fi
+
+    if [ "$OFFICIAL_OK" != 0 ] && [ "$MIRROR_OK" = 0 ]; then
+        printf "\033[33;1mThe official repo is unreachable from this router, the mirror answers — switching is recommended.\033[0m\n"
+    elif [ "$OFFICIAL_OK" = 0 ] && [ "$MIRROR_OK" != 0 ]; then
+        printf "\033[33;1mThe mirror is unreachable now, switching will not help — keep the official feeds.\033[0m\n"
+    fi
+
     echo "Switch opkg feeds to the mirror $MIRROR_URL ?"
     echo "downloads.openwrt.org is often slow or unreachable from Russia, and opkg update goes first."
     echo "Select:"
