@@ -1,0 +1,2 @@
+# Скрипты уезжают на OpenWrt/ash — в рабочей копии всегда LF, даже при core.autocrlf=true
+*.sh text eol=lf
